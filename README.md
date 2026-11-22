@@ -147,8 +147,7 @@ tests/                  Automatisierte Tests
 scripts/                Updates und manuelle Diagnose
 pyproject.toml          Testkonfiguration
 compose.yaml            Lokale Entwicklungsdatenbank
-compose.prod.yaml       Docker-Stack mit Datenbank, Migration, Web und Caddy
-Caddyfile               Reverse-Proxy-Konfiguration (Domain aus HUGO_DOMAIN)
+compose.prod.yaml       Docker-Stack mit Datenbank, Migration und Web
 Dockerfile              Gemeinsames Anwendungsimage
 ```
 
@@ -578,10 +577,7 @@ Für den externen Betrieb die entsprechende HTTPS-Adresse verwenden. Ohne OAuth-
 |---|---|
 | `WEB_PORT` | `127.0.0.1:8000`; Format `[BIND_ADRESSE:]PORT` |
 | `HUGO_IMAGE` | `hugo:local`; gemeinsames Image für Web und Migration |
-| `HUGO_DOMAIN` | Öffentlicher Name für den Caddy-Proxy, erforderlich |
-| `HUGO_TLS_INTERNAL` | `true` für lokale Namen ohne öffentliche Auflösung (Caddy-interne CA) |
-| `HTTP_PORT` / `HTTPS_PORT` | Veröffentlichte Proxy-Ports, Standard `80`/`443` |
-| `FORWARDED_ALLOW_IPS` | `172.16.0.0/12` (Docker-Netz des Caddy-Proxys) |
+| `FORWARDED_ALLOW_IPS` | Standard `127.0.0.1`; für den Betrieb auf die Quell-IP des separaten Proxy-LXC setzen |
 
 Vorlagen: [`.env.example`](.env.example) für lokale Entwicklung und [`.env.prod.template`](.env.prod.template) für Docker.
 
@@ -612,7 +608,7 @@ In `.env.prod` eintragen:
 - Eigenes DB-Passwort, beispielsweise erzeugt mit `openssl rand -hex 32`
 - OpenAI-API-Schlüssel oder eingerichtete ChatGPT-Abo-Anmeldung
 - Erzeugten Passwort-Hash
-- `HUGO_DOMAIN` für den Caddy-Proxy (siehe [Reverse-Proxy und HTTPS](#reverse-proxy-und-https))
+- `WEB_PORT` und `FORWARDED_ALLOW_IPS` für den separaten Caddy-LXC (siehe [Reverse-Proxy und HTTPS](#reverse-proxy-und-https))
 - Bei Bedarf Google-OAuth-Konfiguration
 
 Bei späteren Updates ergänzt [`scripts/merge-env.sh`](scripts/merge-env.sh) neue Schlüssel aus der Vorlage in der bestehenden `.env.prod`, ohne vorhandene Werte zu ändern. Das Update-Skript ruft es automatisch auf.
@@ -723,16 +719,15 @@ und danach wieder starten. Das Update-Skript installiert/aktiviert keine Host-Un
 | `db` | PostgreSQL 17 mit pgvector | Keine |
 | `migrate` | Einmaliger Schemalauf | Datenbank gesund |
 | `web` | FastAPI/Uvicorn | Migration erfolgreich |
-| `caddy` | Reverse-Proxy mit TLS | Web gesund |
 
-Der Migrationscontainer beendet sich bei Erfolg mit Exitcode 0. Die Datenbank hat keinen veröffentlichten Port; der Webserver bindet standardmäßig an Loopback. Caddy veröffentlicht die Ports 80 und 443 und leitet an `web:8000` weiter.
+Der Migrationscontainer beendet sich bei Erfolg mit Exitcode 0. Die Datenbank hat keinen veröffentlichten Port; der Webserver bindet standardmäßig an Loopback. Caddy läuft unabhängig auf einem separaten LXC; für dessen Zugriff muss der Backend-Port gezielt freigegeben werden (siehe unten).
 
 ### Speicherung und Netzwerk
 
 - `hugo_postgres_data` enthält die Datenbank.
 - `model_cache` hält die heruntergeladenen Modelle.
-- `caddy_data` und `caddy_config` enthalten Zertifikate und Laufzeitdaten des Proxys.
-- Web und Caddy verwenden ein internes DB-Netz und ein zusätzliches Netz für ausgehende Verbindungen.
+- Zertifikate und Laufzeitdaten des Proxys werden separat auf dem Caddy-LXC gesichert.
+- Web verwendet ein internes DB-Netz und ein zusätzliches Netz für ausgehende Verbindungen.
 - Das Image verwendet Python 3.12, CPU-PyTorch und den Nutzer `hugo` ohne Root-Rechte.
 - Eine GPU ist nicht erforderlich.
 
@@ -744,7 +739,6 @@ Compose-Volumes gehören zum jeweiligen Projektnamen. Ein anderer Projektname ve
 |---|---|---|
 | Datenbank | Alle 5 Sekunden | 10 MB × 3 |
 | Web | Alle 30 Sekunden, 90 Sekunden Startfrist | 50 MB × 5 |
-| Caddy | Admin-API alle 30 Sekunden | 10 MB × 3 |
 
 `/health` prüft den Webprozess, nicht die Datenbank oder Anmeldung. `restart: unless-stopped` startet beendete Prozesse neu; ein Status `unhealthy` allein löst keinen Neustart aus.
 
@@ -893,31 +887,93 @@ Zwischenzeitliche Änderungen vor einer Wiederherstellung sichern und gegebenenf
 
 ## Reverse-Proxy und HTTPS
 
-Für externen Zugriff HTTPS verwenden. Der Docker-Stack enthält Caddy als Reverse-Proxy; die Konfiguration liegt in der [Caddyfile](Caddyfile) und leitet an `web:8000` weiter. Caddy setzt die benötigten `Host`- und `X-Forwarded-*`-Header automatisch.
+Caddy läuft auf einem eigenständigen LXC und gehört nicht zum Hugo-Compose-Projekt.
+Domain, TLS, Caddy-Konfiguration, Updates und Sicherungen werden dort verwaltet.
+Hugo stellt HTTP im privaten Netz bereit; Browser greifen über HTTPS auf Caddy zu.
 
-### TLS einrichten
+### Verbindung einrichten
 
-1. `HUGO_DOMAIN` in `.env.prod` auf den öffentlichen Namen setzen.
-2. Öffentlich auflösbarer Name: DNS auf den Docker-Host zeigen lassen, Ports 80 und 443 erreichbar machen. Caddy bezieht und erneuert das Zertifikat automatisch.
-3. Nur lokaler Name (z. B. `hugo.fritz.box`): `HUGO_TLS_INTERNAL=true` setzen. Caddy stellt ein Zertifikat der eigenen CA aus. Gegen Browser-Warnungen die Root-CA einmalig auf den Clients installieren:
+Beispieladressen (durch die tatsächlichen Werte ersetzen): Caddy-LXC
+`192.168.1.10`, Hugo-LXC `192.168.1.20`, Domain `hugo.example.com`.
 
-   ```bash
-   docker compose --env-file .env.prod -f compose.prod.yaml \
-     cp caddy:/data/caddy/pki/authorities/local/root.crt caddy-root.crt
+1. In der Proxmox-/Netzwerk-Firewall TCP 8000 zum Hugo-LXC nur von der
+   Caddy-LXC-IP erlauben, für andere Netzwerkquellen sperren. Keine Routerfreigabe
+   für Port 8000 einrichten. Eine reine UFW-Regel auf dem Docker-Host genügt nicht
+   zuverlässig, da veröffentlichte Docker-Ports UFW umgehen können
+   ([Docker-Firewall-Dokumentation](https://docs.docker.com/engine/network/packet-filtering-firewalls/)).
+2. In Hugos `.env.prod` `WEB_PORT=0.0.0.0:8000` und
+   `FORWARDED_ALLOW_IPS=192.168.1.10` setzen. Die Bindung erhält den Zugriff über
+   `127.0.0.1:8000` für Healthcheck und systemd-Timer. Der sichere Vorlagenstandard
+   bleibt Loopback und ist vom Caddy-LXC aus noch nicht erreichbar.
+   `HUGO_COOKIE_SECURE=true` beibehalten und `GOOGLE_REDIRECT_URI` bei Bedarf auf
+   `https://hugo.example.com/ui/kalender/auth/callback` setzen.
+3. Web mit `docker compose --env-file .env.prod -f compose.prod.yaml up -d --build`
+   aktualisieren. PostgreSQL bleibt ohne veröffentlichten Port.
+4. Auf dem Caddy-LXC folgenden Site-Block in die dort verwaltete Caddyfile
+   aufnehmen; vorhandene andere Sites erhalten:
+
+   ```caddyfile
+   hugo.example.com {
+       respond /internal/* 404
+       reverse_proxy 192.168.1.20:8000
+   }
    ```
 
-4. `HUGO_COOKIE_SECURE=true` setzen (Standard).
-5. Google-Callback-URL auf die HTTPS-Adresse umstellen.
+   Bei nativem Caddy mit systemd beispielsweise vor dem Neuladen prüfen:
 
-### Proxy-Vertrauen und Ports
+   ```bash
+   sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+   sudo systemctl reload caddy
+   ```
 
-- `FORWARDED_ALLOW_IPS` muss das Docker-Netz des Caddy-Proxys umfassen; Standard `172.16.0.0/12`.
-- Den Backend-Port 8000 nur für den Proxy erreichbar machen (`WEB_PORT=127.0.0.1:8000`).
-- PostgreSQL-Port 5432 nicht extern veröffentlichen.
-- Falsche Host-/Protokollangaben können bei Formularen HTTP 403 auslösen.
-- Mit `HUGO_COOKIE_SECURE=true` ist eine Anmeldung über unverschlüsseltes HTTP (z. B. direkt über die IP) nicht mehr möglich; der Browser speichert das Secure-Cookie dort nicht.
+5. DNS und gegebenenfalls Routerfreigaben für 80/443 auf den Caddy-LXC richten.
+   Für ausschließlich lokale Namen `tls internal` zum Site-Block ergänzen und
+   die Root-CA dieses Caddy auf den Clients installieren. Bei bereits verwendeter
+   interner CA deren Schlüssel und Zertifikat vor der Umstellung sichern und auf
+   den neuen Caddy übernehmen oder die neue Root-CA auf den Clients installieren.
 
-Hugo verwendet keine WebSockets.
+Caddy übernimmt die erforderlichen Header für dieses HTTP-Upstream automatisch
+([Caddy-Dokumentation](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)).
+`FORWARDED_ALLOW_IPS` muss der tatsächlich bei Uvicorn ankommenden Proxy-Quell-IP
+entsprechen; bei NAT auf dem Ziel prüfen. Nicht pauschal `172.16.0.0/12` oder `*`
+vertrauen. Falsches Proxy-Vertrauen kann HTTPS-Weiterleitungen und Formularprüfungen
+stören. Hugo verwendet keine WebSockets.
+
+### Bestehenden integrierten Caddy ablösen
+
+Vor dem Update mit dem bisherigen Compose-Stand die Caddy-Konfiguration und
+Volumes `caddy_data`/`caddy_config` sichern. Den bisherigen Compose-Projektnamen
+beibehalten, damit Hugo seine Datenbank und seinen Modellcache weiterverwendet.
+Das Update-Skript verwaltet ausschließlich Hugo und entfernt den alten Caddy
+nicht automatisch; er bleibt bis zur geprüften Umschaltung als Rückfalloption.
+
+Nach erfolgreichem Test des neuen Proxys den alten Container gezielt entfernen:
+Mit `docker compose --env-file .env.prod -f compose.prod.yaml ps -a --orphans`
+den Container mit Service `caddy` ermitteln, dann `docker stop <alter-caddy-container>`
+und `docker rm <alter-caddy-container>` ausführen. Kein `down -v` verwenden;
+die alten Proxy-Volumes bis zum Abschluss der Migration behalten.
+Die nicht mehr verwendeten Variablen `HUGO_DOMAIN`, `HUGO_TLS_INTERNAL`,
+`HTTP_PORT` und `HTTPS_PORT` können aus Hugos `.env.prod` entfernt werden.
+Vorhandenes `FORWARDED_ALLOW_IPS=172.16.0.0/12` muss manuell ersetzt werden;
+`merge-env.sh` überschreibt bestehende Werte absichtlich nicht.
+
+### Abnahme auf den beiden LXC
+
+- Auf dem Hugo-LXC: `curl --fail http://127.0.0.1:8000/health` und den bestehenden
+  systemd-Timer prüfen.
+- Auf dem Caddy-LXC: `curl --fail http://192.168.1.20:8000/health` muss erfolgreich
+  sein; von anderen Netzwerkgeräten muss derselbe Zugriff gesperrt sein.
+- Über HTTPS `/health`, Anmeldung, Formularaktion und gegebenenfalls Google-OAuth
+  prüfen. `/internal/proactivity/evaluate` muss über Caddy HTTP 404 liefern.
+- Zertifikatsvertrauen, DNS-Umschaltung und Sicherung des neuen Caddy separat prüfen.
+
+Die Trennung ist erst nach diesen Prüfungen auf dem Zielsystem betrieblich bestätigt.
+
+Lokale Prüfung am 22.11.2026: Compose-Konfiguration mit Testwerten für Loopback-
+und Netzwerkbindung aufgelöst; Services ausschließlich `db`, `migrate`, `web`,
+Proxy-IP, erhaltene Hugo-Volumes und fehlende DB-Portfreigabe geprüft.
+`bash -n scripts/update.sh` und `git diff --check` erfolgreich. Kein Containerstart,
+keine Caddy-LXC-Konfiguration und keine Proxmox-Netzwerkprüfung durchgeführt.
 
 ## Architektur und Datenmodell
 
